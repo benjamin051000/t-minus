@@ -5,18 +5,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 // --- Configuration ---
 const (
-	walkToPlatformSeconds = 600 // 10 min direct walk to Davis platform
-	walkToBusStopSeconds  = 300 // 5 min worst case to Broadway @ Holland St (Teele Sq)
-	walkToTrainSeconds    = 120 // 2 min worst case from Holland @ Dover to Davis platform
+	walkToPlatformSeconds = 600
+	walkToBusStopSeconds  = 300
+	walkToTrainSeconds    = 120
 
 	trainStopID     = "place-davis"
-	busBoardStopID  = "2577" // Broadway @ Holland St - Teele Sq
-	busAlightStopID = "2581" // Holland St @ Dover St
+	busBoardStopID  = "2577"
+	busAlightStopID = "2581"
+
+	listenAddr = ":8080"
 )
 
 // --- Types ---
@@ -40,11 +43,11 @@ type Response struct {
 }
 
 type Option struct {
-	Label        string    // e.g. "Walk" or "Bus 87"
-	LeaveHomeBy  time.Time // when you need to leave
-	OnPlatform   time.Time // when you'd arrive on the platform
-	TrainAt      time.Time // the train you'd catch (for walk option)
-	Description  string    // one-line summary for printing
+	Label       string
+	LeaveHomeBy time.Time
+	OnPlatform  time.Time
+	TrainAt     time.Time
+	Description string
 }
 
 // --- Helpers ---
@@ -84,12 +87,10 @@ func formatDuration(d time.Duration) string {
 func getTrainOptions() []Option {
 	walk := time.Duration(walkToPlatformSeconds) * time.Second
 	url := "https://api-v3.mbta.com/predictions?filter[stop]=" + trainStopID + "&filter[route]=Red&sort=departure_time"
-
 	preds, err := fetchPredictions(url)
 	if err != nil {
 		return nil
 	}
-
 	var options []Option
 	for _, p := range preds {
 		dep, ok := parseTime(p.Attributes.DepartureTime)
@@ -103,7 +104,7 @@ func getTrainOptions() []Option {
 		options = append(options, Option{
 			Label:       "Walk",
 			LeaveHomeBy: leaveBy,
-			OnPlatform:  dep.Add(-10 * time.Second), // effectively at train time
+			OnPlatform:  dep,
 			TrainAt:     dep,
 			Description: fmt.Sprintf("walk to Davis, catch %s train (leave by %s)",
 				dep.Format("3:04 PM"),
@@ -114,17 +115,17 @@ func getTrainOptions() []Option {
 	return options
 }
 
-func showTrainOptions(options []Option) {
+func writeTrainOptions(w *strings.Builder, options []Option) {
 	walk := time.Duration(walkToPlatformSeconds) * time.Second
-	fmt.Println("🚇 RED LINE — walking directly to Davis")
-	fmt.Printf("   Walk time to platform: %s\n\n", formatDuration(walk))
+	fmt.Fprintln(w, "🚇 RED LINE — walking directly to Davis")
+	fmt.Fprintf(w, "   Walk time to platform: %s\n\n", formatDuration(walk))
 	if len(options) == 0 {
-		fmt.Println("   No catchable trains right now.")
+		fmt.Fprintln(w, "   No catchable trains right now.")
 		return
 	}
 	for _, o := range options {
 		untilLeave := time.Until(o.LeaveHomeBy).Round(time.Minute)
-		fmt.Printf("   → train at %s | leave home by %s (%s from now)\n",
+		fmt.Fprintf(w, "   → train at %s | leave home by %s (%s from now)\n",
 			o.TrainAt.Format("3:04 PM"),
 			o.LeaveHomeBy.Format("3:04 PM"),
 			formatDuration(untilLeave),
@@ -194,68 +195,77 @@ func getBusOptions() []Option {
 	return options
 }
 
-func showBusOptions(options []Option) {
+func writeBusOptions(w *strings.Builder, options []Option) {
 	walkToBus := time.Duration(walkToBusStopSeconds) * time.Second
 	walkToTrain := time.Duration(walkToTrainSeconds) * time.Second
-	fmt.Println("🚌 ROUTE 87 BUS → Red Line at Davis")
-	fmt.Printf("   Walk to Teele Sq stop: %s | Walk from Dover St to platform: %s\n\n",
+	fmt.Fprintln(w, "🚌 ROUTE 87 BUS → Red Line at Davis")
+	fmt.Fprintf(w, "   Walk to Teele Sq stop: %s | Walk from Dover St to platform: %s\n\n",
 		formatDuration(walkToBus),
 		formatDuration(walkToTrain),
 	)
 	if len(options) == 0 {
-		fmt.Println("   No catchable buses right now.")
+		fmt.Fprintln(w, "   No catchable buses right now.")
 		return
 	}
 	for _, o := range options {
 		untilLeave := time.Until(o.LeaveHomeBy).Round(time.Minute)
-		fmt.Printf("   → %s\n", o.Description)
-		fmt.Printf("      leave home in %s\n", formatDuration(untilLeave))
+		fmt.Fprintf(w, "   → %s\n", o.Description)
+		fmt.Fprintf(w, "      leave home in %s\n", untilLeave)
 	}
 }
 
 // --- Recommendation ---
 
-func recommend(trainOptions, busOptions []Option) {
-	// Find the soonest option from each that gets you on the platform
+func writeRecommendation(w *strings.Builder, trainOptions, busOptions []Option) {
 	var best *Option
-
 	for _, o := range trainOptions {
 		o := o
 		if best == nil || o.OnPlatform.Before(best.OnPlatform) {
 			best = &o
 		}
-		break // first catchable is soonest
+		break
 	}
 	for _, o := range busOptions {
 		o := o
 		if best == nil || o.OnPlatform.Before(best.OnPlatform) {
 			best = &o
 		}
-		break // first catchable is soonest
+		break
 	}
 
-	fmt.Println()
-	fmt.Println("════════════════════════════════════════")
+	fmt.Fprintln(w, "\n════════════════════════════════════════")
 	if best == nil {
-		fmt.Println("  ❌ No options available right now.")
-		return
+		fmt.Fprintln(w, "  ❌ No options available right now.")
+	} else {
+		untilLeave := time.Until(best.LeaveHomeBy).Round(time.Minute)
+		fmt.Fprintf(w, "  ✅ Take the %s\n", best.Label)
+		fmt.Fprintf(w, "     %s\n", best.Description)
+		fmt.Fprintf(w, "     Leave home in %s\n", formatDuration(untilLeave))
 	}
-	untilLeave := time.Until(best.LeaveHomeBy).Round(time.Minute)
-	fmt.Printf("  ✅ Take the %s\n", best.Label)
-	fmt.Printf("     %s\n", best.Description)
-	fmt.Printf("     Leave home in %s\n", formatDuration(untilLeave))
-	fmt.Println("════════════════════════════════════════")
+	fmt.Fprintln(w, "════════════════════════════════════════")
+}
+
+// --- HTTP handler ---
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	trainOptions := getTrainOptions()
+	busOptions := getBusOptions()
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "T-Minus — updated %s\n\n", time.Now().Format("3:04:05 PM"))
+	writeTrainOptions(&sb, trainOptions)
+	fmt.Fprintln(&sb)
+	writeBusOptions(&sb, busOptions)
+	writeRecommendation(&sb, trainOptions, busOptions)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, "<pre>%s</pre>", sb.String())
 }
 
 // --- Main ---
 
 func main() {
-	trainOptions := getTrainOptions()
-	busOptions := getBusOptions()
-
-	showTrainOptions(trainOptions)
-	fmt.Println()
-	showBusOptions(busOptions)
-
-	recommend(trainOptions, busOptions)
+	http.HandleFunc("/", handler)
+	fmt.Printf("T-Minus running on %s\n", listenAddr)
+	http.ListenAndServe(listenAddr, nil)
 }
