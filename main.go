@@ -252,7 +252,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	busOptions := getBusOptions()
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "T-Minus — updated %s\n\n", time.Now().Format("3:04:05 PM"))
+	loc, _ := time.LoadLocation("America/New_York")
+	fmt.Fprintf(&sb, "T-Minus — updated %s\n\n", time.Now().In(loc).Format("3:04:05 PM"))
 	writeTrainOptions(&sb, trainOptions)
 	fmt.Fprintln(&sb)
 	writeBusOptions(&sb, busOptions)
